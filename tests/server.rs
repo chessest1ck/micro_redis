@@ -99,3 +99,75 @@ async fn no_new_connections_after_shutdown() {
         }
     }
 }
+
+const PING_REPLY: &[u8] = b"-ERR unknown command 'PING'\r\n";
+const RESP_PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+async fn read_reply(stream: &mut TcpStream) -> Vec<u8> {
+    let mut buf = [0u8; 256];
+    let n = timeout(T, stream.read(&mut buf)).await.unwrap().unwrap();
+    buf[..n].to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resp_array_command() {
+    let (addr, token, handle) = start().await;
+    let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
+    c.write_all(RESP_PING).await.unwrap();
+    assert_eq!(read_reply(&mut c).await, PING_REPLY);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fragmented_frame_waits_for_completion() {
+    let (addr, token, handle) = start().await;
+    let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
+    c.write_all(b"*1\r\n$4\r\nPI").await.unwrap();
+    let mut buf = [0u8; 256];
+    assert!(
+        timeout(Duration::from_millis(150), c.read(&mut buf))
+            .await
+            .is_err()
+    );
+    c.write_all(b"NG\r\n").await.unwrap();
+    assert_eq!(read_reply(&mut c).await, PING_REPLY);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protocol_error_replies_then_closes() {
+    let (addr, token, handle) = start().await;
+    let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
+    c.write_all(b"*1\r\n:5\r\n").await.unwrap();
+    let reply = read_reply(&mut c).await;
+    assert!(reply.starts_with(b"-ERR Protocol error: expected '$', got ':'"));
+    let mut buf = [0u8; 16];
+    let n = timeout(T, c.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(n, 0);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_safe_argument() {
+    let (addr, token, handle) = start().await;
+    let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
+    c.write_all(b"*1\r\n$5\r\na\r\nbc\r\n").await.unwrap();
+    assert_eq!(read_reply(&mut c).await, b"-ERR unknown command 'a  bc'\r\n");
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sequential_commands_one_connection() {
+    let (addr, token, handle) = start().await;
+    let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
+    for _ in 0..10 {
+        c.write_all(RESP_PING).await.unwrap();
+        assert_eq!(read_reply(&mut c).await, PING_REPLY);
+    }
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
