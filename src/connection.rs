@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -7,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::codec::{CodecError, RespCodec};
 use crate::reply::Reply;
 use crate::session::Session;
+use crate::store::Store;
 
 /// One client connection.
 ///
@@ -19,13 +22,16 @@ pub struct Connection {
     framed: Framed<TcpStream, RespCodec>,
     #[allow(dead_code)] // wired in Phase 4
     session: Session,
+    #[allow(dead_code)] // wired in Phase 4
+    store: Arc<Store>,
 }
 
 impl Connection {
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: TcpStream, store: Arc<Store>) -> Self {
         Connection {
             framed: Framed::new(stream, RespCodec::new()),
             session: Session::new(),
+            store,
         }
     }
 

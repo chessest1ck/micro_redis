@@ -4,3 +4,4 @@ pub mod connection;
 pub mod reply;
 pub mod server;
 pub mod session;
+pub mod store;
