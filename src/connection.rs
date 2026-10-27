@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
 use crate::codec::{CodecError, RespCodec};
+use crate::command::{self, Command};
 use crate::reply::Reply;
 use crate::session::Session;
 use crate::store::Store;
@@ -20,9 +20,7 @@ use crate::store::Store;
 /// decoded, so a partially received request can never take effect.
 pub struct Connection {
     framed: Framed<TcpStream, RespCodec>,
-    #[allow(dead_code)] // wired in Phase 4
     session: Session,
-    #[allow(dead_code)] // wired in Phase 4
     store: Arc<Store>,
 }
 
@@ -57,7 +55,11 @@ impl Connection {
                 },
             };
 
-            let reply = dispatch(args);
+            let permit = self.session.begin_command();
+            let reply = match Command::parse(args) {
+                Ok(cmd) => command::execute(cmd, permit, &mut self.session, &self.store),
+                Err(reply) => reply,
+            };
 
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
@@ -72,13 +74,4 @@ fn into_io(e: CodecError) -> std::io::Error {
         CodecError::Io(e) => e,
         CodecError::Protocol(p) => std::io::Error::other(p.message()),
     }
-}
-
-/// PHASE 2 PLACEHOLDER — replaced by command dispatch in Phase 4.
-fn dispatch(args: Vec<Bytes>) -> Reply {
-    let name = String::from_utf8_lossy(&args[0]);
-    Reply::Error(format!(
-        "ERR unknown command '{}'",
-        name.chars().take(128).collect::<String>()
-    ))
 }

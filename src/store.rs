@@ -61,7 +61,13 @@ impl Db {
     }
 
     pub fn push(&mut self, key: Bytes, values: Vec<Bytes>, end: End) -> Result<usize, WrongType> {
-        debug_assert!(!values.is_empty());
+        if values.is_empty() {
+            return match self.data.get(&key[..]) {
+                None => Ok(0),
+                Some(Value::List(l)) => Ok(l.len()),
+                Some(Value::Str(_)) => Err(WrongType),
+            };
+        }
         let entry = self
             .data
             .entry(key)
@@ -146,6 +152,13 @@ mod tests {
 
     fn b(s: &str) -> Bytes {
         Bytes::copy_from_slice(s.as_bytes())
+    }
+
+    #[test]
+    fn push_empty_values_inserts_nothing() {
+        let mut db = Db::default();
+        assert_eq!(db.push(b("k"), vec![], End::Right), Ok(0));
+        assert_eq!(db.exists(&[b("k")]), 0);
     }
 
     #[test]
