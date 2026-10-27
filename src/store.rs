@@ -2,12 +2,15 @@
 //! the database the session selected, so its linearization point is inside that
 //! critical section, which lies inside the command's request/response window;
 //! no lock is held across `.await`, and no code path holds two locks, so
-//! deadlock is impossible.
+//! deadlock is impossible. Blocked clients are registered and served inside the
+//! same critical sections as the data they wait on, so registration, every push,
+//! and every hand-off are atomic with respect to each other.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
+use tokio::sync::oneshot;
 
 use crate::session::NUM_DATABASES;
 
@@ -33,12 +36,28 @@ pub enum End {
     Right,
 }
 
+pub type WaiterId = u64;
+/// `(key, value)` handed to a blocked client.
+pub type Delivery = (Bytes, Bytes);
+
+#[derive(Debug)]
+struct Waiter {
+    keys: Vec<Bytes>,
+    end: End,
+    tx: oneshot::Sender<Delivery>,
+}
+
 /// One database. All methods are synchronous and run while the caller holds
 /// this database's lock, so each call is atomic with respect to every other
 /// command on the same database.
 #[derive(Debug, Default)]
 pub struct Db {
     data: HashMap<Bytes, Value>,
+    /// Per key, waiter ids in registration (FIFO) order.
+    queues: HashMap<Bytes, VecDeque<WaiterId>>,
+    /// Live registrations. A waiter is in here iff it has been neither served nor unblocked.
+    waiters: HashMap<WaiterId, Waiter>,
+    next_id: WaiterId,
 }
 
 impl Db {
@@ -70,7 +89,7 @@ impl Db {
         }
         let entry = self
             .data
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| Value::List(VecDeque::new()));
         let Value::List(list) = entry else {
             return Err(WrongType);
@@ -79,7 +98,9 @@ impl Db {
             End::Left => values.into_iter().for_each(|v| list.push_front(v)),
             End::Right => values.into_iter().for_each(|v| list.push_back(v)),
         }
-        Ok(list.len())
+        let len = list.len();
+        self.serve(&key);
+        Ok(len)
     }
 
     pub fn pop(&mut self, key: &[u8], end: End) -> Result<Option<Bytes>, WrongType> {
@@ -98,6 +119,96 @@ impl Db {
             self.data.remove(key);
         }
         Ok(popped)
+    }
+
+    pub fn pop_first(&mut self, keys: &[Bytes], end: End) -> Result<Option<Delivery>, WrongType> {
+        for key in keys {
+            if let Some(v) = self.pop(key, end)? {
+                return Ok(Some((key.clone(), v)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn block(&mut self, keys: Vec<Bytes>, end: End) -> (WaiterId, oneshot::Receiver<Delivery>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (tx, rx) = oneshot::channel();
+        for k in &keys {
+            self.queues.entry(k.clone()).or_default().push_back(id);
+        }
+        self.waiters.insert(id, Waiter { keys, end, tx });
+        (id, rx)
+    }
+
+    /// `true` if the waiter was still registered (never served); `false` if it
+    /// was already served, in which case its value is in the receiver.
+    pub fn unblock(&mut self, id: WaiterId) -> bool {
+        let Some(waiter) = self.waiters.remove(&id) else {
+            return false;
+        };
+        self.dequeue_all(id, &waiter.keys);
+        true
+    }
+
+    fn dequeue_all(&mut self, id: WaiterId, keys: &[Bytes]) {
+        for k in keys {
+            if let Some(q) = self.queues.get_mut(k) {
+                q.retain(|&w| w != id);
+                if q.is_empty() {
+                    self.queues.remove(k);
+                }
+            }
+        }
+    }
+
+    fn serve(&mut self, key: &Bytes) {
+        loop {
+            if !matches!(self.data.get(key), Some(Value::List(l)) if !l.is_empty()) {
+                return;
+            }
+            let Some(q) = self.queues.get_mut(key) else {
+                return;
+            };
+            let Some(id) = q.pop_front() else {
+                self.queues.remove(key);
+                return;
+            };
+            if q.is_empty() {
+                self.queues.remove(key);
+            }
+            let Some(waiter) = self.waiters.remove(&id) else {
+                continue;
+            };
+            self.dequeue_all(id, &waiter.keys);
+            let v = match self.pop(key, waiter.end) {
+                Ok(Some(v)) => v,
+                _ => unreachable!("serve: list checked non-empty under the lock"),
+            };
+            if let Err((_, v)) = waiter.tx.send((key.clone(), v)) {
+                match self
+                    .data
+                    .entry(key.clone())
+                    .or_insert_with(|| Value::List(VecDeque::new()))
+                {
+                    Value::List(l) => match waiter.end {
+                        End::Left => l.push_front(v),
+                        End::Right => l.push_back(v),
+                    },
+                    Value::Str(_) => unreachable!("serve: key was a list"),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.waiters.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_count(&self) -> usize {
+        self.queues.values().map(VecDeque::len).sum()
     }
 }
 
@@ -159,6 +270,138 @@ mod tests {
         let mut db = Db::default();
         assert_eq!(db.push(b("k"), vec![], End::Right), Ok(0));
         assert_eq!(db.exists(&[b("k")]), 0);
+    }
+
+    fn push1(db: &mut Db, k: &str, vals: &[&str], end: End) -> usize {
+        db.push(b(k), vals.iter().map(|v| b(v)).collect(), end)
+            .unwrap()
+    }
+
+    #[test]
+    fn pop_first_order_and_wrongtype() {
+        let mut db = Db::default();
+        push1(&mut db, "b", &["x"], End::Right);
+        push1(&mut db, "c", &["y"], End::Right);
+        assert_eq!(
+            db.pop_first(&[b("a"), b("b"), b("c")], End::Left),
+            Ok(Some((b("b"), b("x"))))
+        );
+        db.set(b("a"), b("s"));
+        push1(&mut db, "b", &["x"], End::Right);
+        assert_eq!(
+            db.pop_first(&[b("a"), b("b")], End::Left),
+            Err(WrongType)
+        );
+        let mut empty = Db::default();
+        assert_eq!(empty.pop_first(&[b("a"), b("b")], End::Left), Ok(None));
+    }
+
+    #[test]
+    fn serve_on_push() {
+        let mut db = Db::default();
+        let (_, mut rx) = db.block(vec![b("q")], End::Left);
+        assert_eq!(push1(&mut db, "q", &["x"], End::Right), 1);
+        assert_eq!(rx.try_recv().unwrap(), (b("q"), b("x")));
+        assert_eq!(db.exists(&[b("q")]), 0);
+        assert_eq!(db.waiter_count(), 0);
+        assert_eq!(db.queued_count(), 0);
+    }
+
+    #[test]
+    fn serve_is_fifo() {
+        let mut db = Db::default();
+        let (_, mut a) = db.block(vec![b("q")], End::Left);
+        let (_, mut bb) = db.block(vec![b("q")], End::Left);
+        push1(&mut db, "q", &["x"], End::Right);
+        assert_eq!(a.try_recv().unwrap(), (b("q"), b("x")));
+        assert!(bb.try_recv().is_err());
+        push1(&mut db, "q", &["y"], End::Right);
+        assert_eq!(bb.try_recv().unwrap(), (b("q"), b("y")));
+    }
+
+    #[test]
+    fn one_push_serves_many() {
+        let mut db = Db::default();
+        let mut rxs: Vec<_> = (0..3)
+            .map(|_| db.block(vec![b("q")], End::Left).1)
+            .collect();
+        assert_eq!(push1(&mut db, "q", &["a", "b", "c"], End::Right), 3);
+        for (rx, want) in rxs.iter_mut().zip(["a", "b", "c"]) {
+            assert_eq!(rx.try_recv().unwrap(), (b("q"), b(want)));
+        }
+        assert_eq!(db.exists(&[b("q")]), 0);
+    }
+
+    #[test]
+    fn right_waiter_takes_tail() {
+        let mut db = Db::default();
+        let (_, mut rx) = db.block(vec![b("q")], End::Right);
+        push1(&mut db, "q", &["a", "b"], End::Right);
+        assert_eq!(rx.try_recv().unwrap(), (b("q"), b("b")));
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("a"))));
+    }
+
+    #[test]
+    fn lpush_serves_left_waiter() {
+        let mut db = Db::default();
+        let (_, mut rx) = db.block(vec![b("q")], End::Left);
+        assert_eq!(push1(&mut db, "q", &["a", "b", "c"], End::Left), 3);
+        assert_eq!(rx.try_recv().unwrap(), (b("q"), b("c")));
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("b"))));
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("a"))));
+    }
+
+    #[test]
+    fn multi_key_waiter_served_once() {
+        let mut db = Db::default();
+        let (_, mut rx) = db.block(vec![b("k1"), b("k2")], End::Left);
+        push1(&mut db, "k2", &["x"], End::Right);
+        assert_eq!(rx.try_recv().unwrap(), (b("k2"), b("x")));
+        assert_eq!(db.queued_count(), 0);
+        assert_eq!(push1(&mut db, "k1", &["y"], End::Right), 1);
+        assert_eq!(db.pop(b"k1", End::Left), Ok(Some(b("y"))));
+    }
+
+    #[test]
+    fn dropped_receiver_is_skipped_or_restored() {
+        let mut db = Db::default();
+        let (_, rx_a) = db.block(vec![b("q")], End::Left);
+        drop(rx_a);
+        let (_, mut rx_b) = db.block(vec![b("q")], End::Left);
+        push1(&mut db, "q", &["x"], End::Right);
+        assert_eq!(rx_b.try_recv().unwrap(), (b("q"), b("x")));
+        assert_eq!(db.exists(&[b("q")]), 0);
+        assert_eq!(db.waiter_count(), 0);
+
+        let mut db = Db::default();
+        let (_, rx_a) = db.block(vec![b("q")], End::Left);
+        drop(rx_a);
+        assert_eq!(push1(&mut db, "q", &["x"], End::Right), 1);
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("x"))));
+        assert_eq!(db.waiter_count(), 0);
+    }
+
+    #[test]
+    fn unblock_deregisters() {
+        let mut db = Db::default();
+        let (id, _rx) = db.block(vec![b("q")], End::Left);
+        assert!(db.unblock(id));
+        assert!(!db.unblock(id));
+        push1(&mut db, "q", &["x"], End::Right);
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("x"))));
+        assert_eq!(db.waiter_count(), 0);
+        assert_eq!(db.queued_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_keys_served_once() {
+        let mut db = Db::default();
+        let (_, mut rx) = db.block(vec![b("q"), b("q")], End::Left);
+        push1(&mut db, "q", &["x"], End::Right);
+        assert_eq!(rx.try_recv().unwrap(), (b("q"), b("x")));
+        assert_eq!(db.queued_count(), 0);
+        push1(&mut db, "q", &["y"], End::Right);
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("y"))));
     }
 
     #[test]

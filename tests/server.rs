@@ -335,3 +335,357 @@ async fn shutdown_with_non_reading_client() {
     assert!(matches!(timeout(T, handle).await, Ok(Ok(Ok(())))));
     writer.abort();
 }
+
+// ---- Phase 5: blocking pops ----
+
+fn encode(parts: &[&[u8]]) -> Vec<u8> {
+    let mut req = format!("*{}\r\n", parts.len()).into_bytes();
+    for p in parts {
+        req.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+        req.extend_from_slice(p);
+        req.extend_from_slice(b"\r\n");
+    }
+    req
+}
+
+async fn send_only(stream: &mut TcpStream, parts: &[&[u8]]) {
+    timeout(T, stream.write_all(&encode(parts)))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Length of the first complete RESP reply in `buf`, if one is present.
+fn reply_len(buf: &[u8]) -> Option<usize> {
+    let eol = buf.windows(2).position(|w| w == b"\r\n")?;
+    let head = std::str::from_utf8(&buf[1..eol]).unwrap();
+    let after = eol + 2;
+    match buf[0] {
+        b'+' | b'-' | b':' => Some(after),
+        b'$' => {
+            let n: i64 = head.parse().unwrap();
+            if n < 0 {
+                return Some(after);
+            }
+            let end = after + n as usize + 2;
+            (buf.len() >= end).then_some(end)
+        }
+        b'*' => {
+            let n: i64 = head.parse().unwrap();
+            let mut pos = after;
+            for _ in 0..n.max(0) {
+                pos += reply_len(&buf[pos..])?;
+            }
+            Some(pos)
+        }
+        other => panic!("bad reply type {other}"),
+    }
+}
+
+async fn read_full_reply(stream: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    loop {
+        if !buf.is_empty()
+            && let Some(n) = reply_len(&buf)
+        {
+            assert_eq!(n, buf.len(), "extra bytes after reply");
+            return buf;
+        }
+        let mut chunk = [0u8; 4096];
+        let n = timeout(T, stream.read(&mut chunk)).await.unwrap().unwrap();
+        assert!(n > 0, "connection closed mid-reply");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn read_n(stream: &mut TcpStream, n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    timeout(T, stream.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    buf
+}
+
+fn pair(k: &str, v: &str) -> Vec<u8> {
+    format!("*2\r\n${}\r\n{k}\r\n${}\r\n{v}\r\n", k.len(), v.len()).into_bytes()
+}
+
+const NULL_ARRAY: &[u8] = b"*-1\r\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blpop_immediate() {
+    let (addr, token, handle) = start().await;
+    let mut c = connect(addr).await;
+    assert_eq!(cmd(&mut c, &[b"RPUSH", b"q", b"a"]).await, b":1\r\n");
+    send_only(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+    assert_eq!(read_full_reply(&mut c).await, pair("q", "a"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blpop_timeout() {
+    let (addr, token, handle) = start().await;
+    let mut c = connect(addr).await;
+    let start_t = std::time::Instant::now();
+    send_only(&mut c, &[b"BLPOP", b"q", b"0.1"]).await;
+    assert_eq!(read_full_reply(&mut c).await, NULL_ARRAY);
+    let elapsed = start_t.elapsed();
+    assert!(elapsed >= Duration::from_millis(90), "{elapsed:?}");
+    assert!(elapsed < T, "{elapsed:?}");
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blpop_wakes_on_push() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BLPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut b = connect(addr).await;
+    assert_eq!(cmd(&mut b, &[b"RPUSH", b"q", b"x"]).await, b":1\r\n");
+    assert_eq!(read_full_reply(&mut a).await, pair("q", "x"));
+    assert_eq!(cmd(&mut b, &[b"EXISTS", b"q"]).await, b":0\r\n");
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fifo_order() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BLPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut b = connect(addr).await;
+    send_only(&mut b, &[b"BLPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut c = connect(addr).await;
+    assert_eq!(cmd(&mut c, &[b"RPUSH", b"q", b"1", b"2"]).await, b":2\r\n");
+    assert_eq!(read_full_reply(&mut a).await, pair("q", "1"));
+    assert_eq!(read_full_reply(&mut b).await, pair("q", "2"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_key() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BLPOP", b"a", b"b", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = connect(addr).await;
+    assert_eq!(cmd(&mut c, &[b"RPUSH", b"b", b"x"]).await, b":1\r\n");
+    assert_eq!(read_full_reply(&mut a).await, pair("b", "x"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brpop_tail() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BRPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = connect(addr).await;
+    assert_eq!(
+        cmd(&mut c, &[b"RPUSH", b"q", b"1", b"2", b"3"]).await,
+        b":3\r\n"
+    );
+    assert_eq!(read_full_reply(&mut a).await, pair("q", "3"));
+    send_only(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+    assert_eq!(read_full_reply(&mut c).await, pair("q", "1"));
+    send_only(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+    assert_eq!(read_full_reply(&mut c).await, pair("q", "2"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_waiters_one_push() {
+    let (addr, token, handle) = start().await;
+    let mut waiters = Vec::new();
+    for _ in 0..10 {
+        let mut c = connect(addr).await;
+        send_only(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+        waiters.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let vals: Vec<String> = (0..10).map(|i| format!("v{i}")).collect();
+    let mut parts: Vec<&[u8]> = vec![b"RPUSH", b"q"];
+    parts.extend(vals.iter().map(|v| v.as_bytes()));
+    let mut p = connect(addr).await;
+    assert_eq!(cmd(&mut p, &parts).await, b":10\r\n");
+    let mut got = HashSet::new();
+    for w in &mut waiters {
+        assert!(got.insert(read_full_reply(w).await), "duplicate delivery");
+    }
+    let want: HashSet<Vec<u8>> = vals.iter().map(|v| pair("q", v)).collect();
+    assert_eq!(got, want);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_while_blocked_does_not_lose_value() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BLPOP", b"q", b"0"]).await;
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut b = connect(addr).await;
+    assert_eq!(cmd(&mut b, &[b"RPUSH", b"q", b"x"]).await, b":1\r\n");
+    let mut c = connect(addr).await;
+    send_only(&mut c, &[b"BLPOP", b"q", b"0"]).await;
+    assert_eq!(read_full_reply(&mut c).await, pair("q", "x"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+// Probabilistic: deterministic H3 coverage is the two `resolve_timeout_*` unit tests in command.rs.
+#[tokio::test(flavor = "multi_thread")]
+async fn timeout_push_race_conserves_values() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (addr, token, handle) = start().await;
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // `Some(value)` for a delivery `[q, value]`, `None` for `*-1`.
+    fn parse_pop(r: &[u8]) -> Option<String> {
+        if r == NULL_ARRAY {
+            return None;
+        }
+        let s = std::str::from_utf8(r).unwrap();
+        let parts: Vec<&str> = s.split("\r\n").collect();
+        assert_eq!(parts[0], "*2", "{s:?}");
+        Some(parts[4].to_string())
+    }
+
+    let poppers: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut c = connect(addr).await;
+                let mut got = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    send_only(&mut c, &[b"BLPOP", b"q", b"0.01"]).await;
+                    if let Some(v) = parse_pop(&read_full_reply(&mut c).await) {
+                        got.push(v);
+                    }
+                }
+                got
+            })
+        })
+        .collect();
+    let pushers: Vec<_> = (0..4)
+        .map(|t| {
+            tokio::spawn(async move {
+                let mut c = connect(addr).await;
+                for i in 0..250 {
+                    let v = format!("p{t}-{i}");
+                    let r = cmd(&mut c, &[b"RPUSH", b"q", v.as_bytes()]).await;
+                    assert!(r.starts_with(b":"), "{r:?}");
+                    if i % 5 == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+        })
+        .collect();
+    for p in pushers {
+        p.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.store(true, Ordering::SeqCst);
+    let mut all = Vec::new();
+    for p in poppers {
+        all.extend(p.await.unwrap());
+    }
+    let mut c = connect(addr).await;
+    loop {
+        send_only(&mut c, &[b"BLPOP", b"q", b"0.01"]).await;
+        match parse_pop(&read_full_reply(&mut c).await) {
+            Some(v) => all.push(v),
+            None => break,
+        }
+    }
+    let set: HashSet<_> = all.iter().cloned().collect();
+    assert_eq!(all.len(), 1000, "lost or duplicated values");
+    let want: HashSet<String> = (0..4)
+        .flat_map(|t| (0..250).map(move |i| format!("p{t}-{i}")))
+        .collect();
+    assert_eq!(set, want);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn select_isolates_blocking() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    assert_eq!(cmd(&mut a, &[b"SELECT", b"1"]).await, b"+OK\r\n");
+    send_only(&mut a, &[b"BLPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut b = connect(addr).await;
+    assert_eq!(cmd(&mut b, &[b"RPUSH", b"q", b"x"]).await, b":1\r\n");
+    let mut buf = [0u8; 64];
+    assert!(
+        timeout(Duration::from_millis(200), a.read(&mut buf))
+            .await
+            .is_err(),
+        "db 1 waiter was woken by a db 0 push"
+    );
+    let mut c = connect(addr).await;
+    assert_eq!(cmd(&mut c, &[b"SELECT", b"1"]).await, b"+OK\r\n");
+    assert_eq!(cmd(&mut c, &[b"RPUSH", b"q", b"y"]).await, b":1\r\n");
+    assert_eq!(read_full_reply(&mut a).await, pair("q", "y"));
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrongtype_blpop() {
+    let (addr, token, handle) = start().await;
+    let mut c = connect(addr).await;
+    assert_eq!(cmd(&mut c, &[b"SET", b"s", b"x"]).await, b"+OK\r\n");
+    assert_eq!(
+        cmd(&mut c, &[b"BLPOP", b"s", b"0"]).await,
+        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    );
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_sent_while_blocked_runs_after() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    let mut req = encode(&[b"BLPOP", b"q", b"0"]);
+    req.extend_from_slice(&encode(&[b"PING"]));
+    timeout(T, a.write_all(&req)).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut b = connect(addr).await;
+    assert_eq!(cmd(&mut b, &[b"RPUSH", b"q", b"x"]).await, b":1\r\n");
+    let mut want = pair("q", "x");
+    want.extend_from_slice(b"+PONG\r\n");
+    assert_eq!(read_n(&mut a, want.len()).await, want);
+    token.cancel();
+    let _ = timeout(T, handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_while_blocked() {
+    let (addr, token, handle) = start().await;
+    let mut a = connect(addr).await;
+    send_only(&mut a, &[b"BLPOP", b"q", b"0"]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    token.cancel();
+    assert!(matches!(timeout(T, handle).await, Ok(Ok(Ok(())))));
+    let mut buf = [0u8; 16];
+    let n = timeout(T, a.read(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(n, 0);
+}

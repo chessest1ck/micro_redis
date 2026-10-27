@@ -3,11 +3,15 @@
 //! section; `PING` takes no lock (exempt from linearizability); invalid
 //! requests are rejected before any lock and change no state.
 
+use std::time::Duration;
+
 use bytes::Bytes;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::reply::Reply;
 use crate::session::{SelectPermit, Session};
-use crate::store::{End, Store, WrongType};
+use crate::store::{Delivery, End, Store, WaiterId, WrongType};
 
 /// A validated client command. Constructed only by `Command::parse`, which
 /// guarantees arity (e.g. `Push::values` is never empty).
@@ -23,6 +27,28 @@ pub enum Command {
         end: End,
     },
     Select(Bytes),
+    /// `timeout: None` = block forever.
+    BPop {
+        keys: Vec<Bytes>,
+        timeout: Option<Duration>,
+        end: End,
+    },
+}
+
+/// What the connection should do next.
+#[derive(Debug)]
+pub enum Outcome {
+    Reply(Reply),
+    Block(Blocked),
+}
+
+#[derive(Debug)]
+pub struct Blocked {
+    pub db: u8,
+    pub id: WaiterId,
+    pub rx: oneshot::Receiver<Delivery>,
+    /// `None` = no timeout.
+    pub deadline: Option<Instant>,
 }
 
 impl Command {
@@ -83,6 +109,24 @@ impl Command {
                 (2, Some(i)) => Ok(Command::Select(i)),
                 _ => Err(wrong("select")),
             }
+        } else if name.eq_ignore_ascii_case(b"BLPOP") || name.eq_ignore_ascii_case(b"BRPOP") {
+            let (end, label) = if name.eq_ignore_ascii_case(b"BLPOP") {
+                (End::Left, "blpop")
+            } else {
+                (End::Right, "brpop")
+            };
+            if n < 3 {
+                return Err(wrong(label));
+            }
+            if n > 7 {
+                return Err(Reply::Error(format!(
+                    "ERR at most 5 keys are allowed for '{label}' command"
+                )));
+            }
+            let mut keys: Vec<Bytes> = it.collect();
+            let last = keys.pop().unwrap();
+            let timeout = parse_timeout(&last)?;
+            Ok(Command::BPop { keys, timeout, end })
         } else {
             let mut rest = String::new();
             for a in it {
@@ -101,6 +145,37 @@ impl Command {
     }
 }
 
+fn parse_timeout(raw: &[u8]) -> Result<Option<Duration>, Reply> {
+    let t = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|t| t.is_finite())
+        .ok_or_else(|| Reply::Error("ERR timeout is not a float or out of range".into()))?;
+    if t < 0.0 {
+        return Err(Reply::Error("ERR timeout is negative".into()));
+    }
+    if t == 0.0 {
+        return Ok(None);
+    }
+    Duration::try_from_secs_f64(t)
+        .map(Some)
+        .map_err(|_| Reply::Error("ERR timeout is out of range".into()))
+}
+
+/// Decide a timed-out block under the DB lock: still registered → never served (`*-1`);
+/// already gone → a push served it in an earlier critical section, so the value is in `rx`.
+pub fn resolve_timeout(store: &Store, b: &mut Blocked) -> Reply {
+    let mut db = store.lock(b.db);
+    if db.unblock(b.id) {
+        return Reply::NullArray;
+    }
+    drop(db);
+    match b.rx.try_recv() {
+        Ok((k, v)) => Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]),
+        Err(_) => Reply::NullArray,
+    }
+}
+
 fn wrong_type() -> Reply {
     Reply::Error(WrongType::MESSAGE.into())
 }
@@ -110,8 +185,8 @@ pub fn execute(
     permit: Option<SelectPermit>,
     session: &mut Session,
     store: &Store,
-) -> Reply {
-    match cmd {
+) -> Outcome {
+    let reply = match cmd {
         Command::Ping(None) => Reply::Simple("PONG"),
         Command::Ping(Some(m)) => Reply::Bulk(m),
         Command::Select(i) => match session.select(permit, &i) {
@@ -142,7 +217,25 @@ pub fn execute(
                 Err(WrongType) => wrong_type(),
             }
         }
-    }
+        Command::BPop { keys, timeout, end } => {
+            let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+            let mut db = store.lock(session.db());
+            match db.pop_first(&keys, end) {
+                Err(WrongType) => wrong_type(),
+                Ok(Some((k, v))) => Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]),
+                Ok(None) => {
+                    let (id, rx) = db.block(keys, end);
+                    return Outcome::Block(Blocked {
+                        db: session.db(),
+                        id,
+                        rx,
+                        deadline,
+                    });
+                }
+            }
+        }
+    };
+    Outcome::Reply(reply)
 }
 
 #[cfg(test)]
@@ -254,10 +347,6 @@ mod tests {
                 "ERR unknown command 'FOO', with args beginning with: 'a' 'b' "
             ))
         );
-        assert!(matches!(
-            Command::parse(args(&["BLPOP", "q", "0"])),
-            Err(Reply::Error(m)) if m.starts_with("ERR unknown command 'BLPOP'")
-        ));
     }
 
     #[test]
@@ -290,12 +379,23 @@ mod tests {
         );
     }
 
-    fn run(cmd: &[&str], store: &Store, session: &mut Session) -> Reply {
+    fn reply(o: Outcome) -> Reply {
+        match o {
+            Outcome::Reply(r) => r,
+            Outcome::Block(_) => panic!("unexpected Block"),
+        }
+    }
+
+    fn run_outcome(cmd: &[&str], store: &Store, session: &mut Session) -> Outcome {
         let permit = session.begin_command();
         match Command::parse(args(cmd)) {
             Ok(c) => execute(c, permit, session, store),
-            Err(r) => r,
+            Err(r) => Outcome::Reply(r),
         }
+    }
+
+    fn run(cmd: &[&str], store: &Store, session: &mut Session) -> Reply {
+        reply(run_outcome(cmd, store, session))
     }
 
     fn setup() -> (Store, Session) {
@@ -358,5 +458,107 @@ mod tests {
             run(&["SELECT", "1"], &st, &mut s),
             err("ERR SELECT is only allowed as the first command of a session")
         );
+    }
+
+    #[test]
+    fn parse_bpop() {
+        assert_eq!(
+            Command::parse(args(&["BLPOP", "q", "0"])),
+            Ok(Command::BPop {
+                keys: vec![b("q")],
+                timeout: None,
+                end: End::Left
+            })
+        );
+        assert_eq!(
+            Command::parse(args(&["brpop", "a", "b", "1.5"])),
+            Ok(Command::BPop {
+                keys: vec![b("a"), b("b")],
+                timeout: Some(Duration::from_secs_f64(1.5)),
+                end: End::Right
+            })
+        );
+        assert!(matches!(
+            Command::parse(args(&["BLPOP", "q", "0.0"])),
+            Ok(Command::BPop { timeout: None, .. })
+        ));
+        assert_eq!(Command::parse(args(&["BLPOP", "q"])), Err(wrong("blpop")));
+        assert_eq!(Command::parse(args(&["BRPOP", "q"])), Err(wrong("brpop")));
+        for (name, label) in [("BLPOP", "blpop"), ("BRPOP", "brpop")] {
+            assert_eq!(
+                Command::parse(args(&[name, "1", "2", "3", "4", "5", "6", "0"])),
+                Err(err(&format!(
+                    "ERR at most 5 keys are allowed for '{label}' command"
+                )))
+            );
+        }
+        for bad in ["abc", "nan", "inf"] {
+            assert_eq!(
+                Command::parse(args(&["BLPOP", "q", bad])),
+                Err(err("ERR timeout is not a float or out of range")),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            Command::parse(args(&["BLPOP", "q", "-1"])),
+            Err(err("ERR timeout is negative"))
+        );
+        assert_eq!(
+            Command::parse(args(&["BLPOP", "q", "1e300"])),
+            Err(err("ERR timeout is out of range"))
+        );
+    }
+
+    #[test]
+    fn exec_bpop() {
+        let (st, mut s) = setup();
+        run(&["RPUSH", "q", "a"], &st, &mut s);
+        assert_eq!(
+            run(&["BLPOP", "q", "0"], &st, &mut s),
+            Reply::Array(vec![Reply::Bulk(b("q")), Reply::Bulk(b("a"))])
+        );
+        assert!(matches!(
+            run_outcome(&["BLPOP", "empty", "0"], &st, &mut s),
+            Outcome::Block(_)
+        ));
+        assert_eq!(st.lock(0).waiter_count(), 1);
+        run(&["SET", "s", "x"], &st, &mut s);
+        assert_eq!(
+            run(&["BLPOP", "s", "0"], &st, &mut s),
+            err(WrongType::MESSAGE)
+        );
+    }
+
+    fn block_on_q(st: &Store, s: &mut Session) -> Blocked {
+        match run_outcome(&["BLPOP", "q", "0"], st, s) {
+            Outcome::Block(b) => b,
+            Outcome::Reply(r) => panic!("expected Block, got {r:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_timeout_after_delivery_returns_value() {
+        let (st, mut s) = setup();
+        let mut blk = block_on_q(&st, &mut s);
+        st.lock(0).push(b("q"), vec![b("x")], End::Right).unwrap();
+        assert_eq!(
+            resolve_timeout(&st, &mut blk),
+            Reply::Array(vec![Reply::Bulk(b("q")), Reply::Bulk(b("x"))])
+        );
+        let db = st.lock(0);
+        assert_eq!(db.waiter_count(), 0);
+        assert_eq!(db.exists(&[b("q")]), 0);
+    }
+
+    #[test]
+    fn resolve_timeout_unserved_returns_null() {
+        let (st, mut s) = setup();
+        let mut blk = block_on_q(&st, &mut s);
+        assert_eq!(resolve_timeout(&st, &mut blk), Reply::NullArray);
+        let mut db = st.lock(0);
+        assert_eq!(db.waiter_count(), 0);
+        assert_eq!(db.queued_count(), 0);
+        assert_eq!(db.push(b("q"), vec![b("x")], End::Right), Ok(1));
+        assert_eq!(db.pop(b"q", End::Left), Ok(Some(b("x"))));
     }
 }
