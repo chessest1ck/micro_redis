@@ -58,7 +58,9 @@ impl Command {
         let name = args[0].clone();
         let mut it = args.into_iter().skip(1);
         let wrong = |name: &'static str| {
-            Reply::Error(format!("ERR wrong number of arguments for '{name}' command"))
+            Reply::Error(format!(
+                "ERR wrong number of arguments for '{name}' command"
+            ))
         };
 
         if name.eq_ignore_ascii_case(b"PING") {
@@ -171,8 +173,16 @@ pub fn resolve_timeout(store: &Store, b: &mut Blocked) -> Reply {
     }
     drop(db);
     match b.rx.try_recv() {
-        Ok((k, v)) => Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]),
+        Ok(d) => delivery_reply(d),
         Err(_) => Reply::NullArray,
+    }
+}
+
+/// Reply for a blocked client's hand-off.
+pub fn delivery_reply(d: Delivery) -> Reply {
+    match d {
+        Ok((k, v)) => Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)]),
+        Err(WrongType) => wrong_type(),
     }
 }
 
@@ -258,7 +268,9 @@ mod tests {
     }
 
     fn wrong(name: &str) -> Reply {
-        err(&format!("ERR wrong number of arguments for '{name}' command"))
+        err(&format!(
+            "ERR wrong number of arguments for '{name}' command"
+        ))
     }
 
     #[test]
@@ -268,7 +280,10 @@ mod tests {
             Command::parse(args(&["PING", "msg"])),
             Ok(Command::Ping(Some(b("msg"))))
         );
-        assert_eq!(Command::parse(args(&["GET", "k"])), Ok(Command::Get(b("k"))));
+        assert_eq!(
+            Command::parse(args(&["GET", "k"])),
+            Ok(Command::Get(b("k")))
+        );
         assert_eq!(
             Command::parse(args(&["SET", "k", "v"])),
             Ok(Command::Set(b("k"), b("v")))
@@ -301,8 +316,14 @@ mod tests {
 
     #[test]
     fn parse_case_insensitive() {
-        assert_eq!(Command::parse(args(&["get", "k"])), Ok(Command::Get(b("k"))));
-        assert_eq!(Command::parse(args(&["GeT", "k"])), Ok(Command::Get(b("k"))));
+        assert_eq!(
+            Command::parse(args(&["get", "k"])),
+            Ok(Command::Get(b("k")))
+        );
+        assert_eq!(
+            Command::parse(args(&["GeT", "k"])),
+            Ok(Command::Get(b("k")))
+        );
         assert!(matches!(
             Command::parse(args(&["lpush", "k", "v"])),
             Ok(Command::Push { end: End::Left, .. })
@@ -413,7 +434,10 @@ mod tests {
     #[test]
     fn exec_lists_and_wrongtype() {
         let (st, mut s) = setup();
-        assert_eq!(run(&["RPUSH", "l", "a", "b"], &st, &mut s), Reply::Integer(2));
+        assert_eq!(
+            run(&["RPUSH", "l", "a", "b"], &st, &mut s),
+            Reply::Integer(2)
+        );
         assert_eq!(run(&["LPUSH", "l", "c"], &st, &mut s), Reply::Integer(3));
         assert_eq!(run(&["GET", "l"], &st, &mut s), err(WrongType::MESSAGE));
         run(&["SET", "s", "v"], &st, &mut s);
@@ -548,6 +572,17 @@ mod tests {
         let db = st.lock(0);
         assert_eq!(db.waiter_count(), 0);
         assert_eq!(db.exists(&[b("q")]), 0);
+    }
+
+    #[test]
+    fn resolve_timeout_after_set_returns_wrongtype() {
+        let (st, mut s) = setup();
+        let Outcome::Block(mut blk) = run_outcome(&["BLPOP", "a", "b", "0"], &st, &mut s) else {
+            panic!("expected Block");
+        };
+        assert_eq!(run(&["SET", "a", "x"], &st, &mut s), Reply::Simple("OK"));
+        assert_eq!(resolve_timeout(&st, &mut blk), err(WrongType::MESSAGE));
+        assert_eq!(st.lock(0).waiter_count(), 0);
     }
 
     #[test]

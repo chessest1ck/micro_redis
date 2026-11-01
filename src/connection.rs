@@ -97,7 +97,7 @@ impl Connection {
             tokio::select! {
                 biased;
                 res = &mut b.rx => return Some(match res {
-                    Ok(d) => delivery_reply(d),
+                    Ok(d) => command::delivery_reply(d),
                     Err(_) => Reply::NullArray,
                 }),
                 _ = sleep_until_opt(b.deadline) => return Some(command::resolve_timeout(&self.store, &mut b)),
@@ -124,10 +124,6 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
         Some(t) => sleep_until(t).await,
         None => std::future::pending().await,
     }
-}
-
-fn delivery_reply((k, v): (Bytes, Bytes)) -> Reply {
-    Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(v)])
 }
 
 fn into_io(e: CodecError) -> std::io::Error {

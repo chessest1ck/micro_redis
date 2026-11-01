@@ -156,7 +156,10 @@ async fn binary_safe_argument() {
     let (addr, token, handle) = start().await;
     let mut c = timeout(T, TcpStream::connect(addr)).await.unwrap().unwrap();
     c.write_all(b"*1\r\n$5\r\na\r\nbc\r\n").await.unwrap();
-    assert_eq!(read_reply(&mut c).await, b"-ERR unknown command 'a  bc', with args beginning with: \r\n");
+    assert_eq!(
+        read_reply(&mut c).await,
+        b"-ERR unknown command 'a  bc', with args beginning with: \r\n"
+    );
     token.cancel();
     let _ = timeout(T, handle).await;
 }
@@ -323,7 +326,11 @@ async fn shutdown_with_non_reading_client() {
     let mut c2 = connect(addr).await;
     let writer = tokio::spawn(async move {
         for _ in 0..64 {
-            if c2.write_all(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n").await.is_err() {
+            if c2
+                .write_all(b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n")
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -688,4 +695,27 @@ async fn shutdown_while_blocked() {
     let mut buf = [0u8; 16];
     let n = timeout(T, a.read(&mut buf)).await.unwrap().unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_wakes_blocked_multikey_pop_with_wrongtype() {
+    let (addr, token, handle) = start().await;
+    let mut c1 = connect(addr).await;
+    send_only(&mut c1, &[b"BLPOP", b"a", b"b", b"0"]).await;
+    let mut buf = [0u8; 16];
+    assert!(
+        timeout(Duration::from_millis(100), c1.read(&mut buf))
+            .await
+            .is_err()
+    );
+    let mut c2 = connect(addr).await;
+    assert_eq!(cmd(&mut c2, &[b"SET", b"a", b"x"]).await, b"+OK\r\n");
+    assert_eq!(
+        read_full_reply(&mut c1).await,
+        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    );
+    assert_eq!(cmd(&mut c1, &[b"PING"]).await, b"+PONG\r\n");
+    assert_eq!(cmd(&mut c2, &[b"RPUSH", b"b", b"v"]).await, b":1\r\n");
+    token.cancel();
+    let _ = timeout(T, handle).await;
 }
