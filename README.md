@@ -213,54 +213,6 @@ Supporting facts:
   Its `oneshot` sender is consumed only on the first two routes, after it has been removed. So no
   waiter is served twice, and no value is handed to a waiter that already gave up.
 
-### The four hazards for blocking pops, and how each is closed
-
-**H1: lost wake-up.** This is the classic check-then-sleep race: the client sees the list empty,
-a push lands, and then the client goes to sleep forever.
-*Closed:* the "all keys empty?" check and the registration happen in **one** critical section
-(`execute`, the `BPop` arm). A push either comes before it, so the pop takes the value
-immediately, or after it, so the push sees the waiter and serves it.
-Tests: `blpop_wakes_on_push`, `multi_key`, `store::concurrent_push_pop_conserves_elements`.
-
-**H2: stealing.** A woken waiter goes back to read the list, and another client's immediate `BLPOP`
-takes the value first.
-*Closed:* there is no "wake up and retry". The push pops the value and sends it to the waiter
-inside the push's own critical section, so the value is never visible in the list in between.
-Waiters on a key are served in **FIFO** order of registration. A multi-key waiter is queued on each
-of its keys and served once (I2).
-Tests: `fifo_order`, `many_waiters_one_push`, `store::serve_is_fifo`, `store::one_push_serves_many`,
-`store::multi_key_waiter_served_once`.
-
-**H3: timeout versus delivery.** The timer fires at the same moment a push hands over a value. A
-naive implementation either replies `nil` and loses the value, or delivers it twice.
-*Closed:* the outcome is decided under the lock. `command::resolve_timeout` locks the database and
-calls `unblock(id)`:
-- `true`: the waiter was still registered, so it was never served. Its keys are all missing (I1),
-  so `nil` is correct at this instant.
-- `false`: a push already served it in an earlier critical section, so the value is in the
-  channel. The client replies with that value, which is never lost.
-
-The connection's `select!` is `biased;` toward the channel, so an already-delivered value also wins
-in the common case.
-Tests: `command::resolve_timeout_after_delivery_returns_value` (deterministic: serve first, then
-time out), `command::resolve_timeout_unserved_returns_null`, and the stress test
-`timeout_push_race_conserves_values`.
-
-**H4: disconnect or shutdown while blocked.**
-*Closed:* the connection task locks the database and calls `unblock(id)` before it exits, so a
-departed client is never served later and no value goes to a dead socket. If the send fails anyway
-(the receiver was dropped without `unblock`, for example by a panic), `serve` puts the value back at
-the same end of the list in the same critical section.
-
-The subtle case: **a client is served and then disconnects before its reply is written.** The pop
-*has taken effect*: the push removed the value in its critical section, and other clients may
-already have observed the shorter list. Only the response was lost. Linearizability allows an
-operation whose response never arrives to have taken effect, so the server **does not** put the
-value back. Doing so later would fabricate a write that no client issued, ordered after reads that
-saw the list without it.
-Tests: `disconnect_while_blocked_does_not_lose_value`, `shutdown_while_blocked`,
-`store::unblock_deregisters`, `store::dropped_receiver_is_skipped_or_restored`.
-
 ### The SET case
 
 Real Redis lets this happen:
