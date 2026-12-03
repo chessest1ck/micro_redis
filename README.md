@@ -119,7 +119,7 @@ except where the course spec, or linearizability, says otherwise. Names are case
 | `PING [message]` | As in Redis. Exempt from linearizability: it never touches a database. | O(1) |
 | `SELECT index` | `0`–`15`. **Only allowed as the first command of a connection.** Any other first command, including a failed `SELECT`, closes that window. | O(1) |
 | `GET key` | As in Redis. `WRONGTYPE` on a list. | O(1) |
-| `SET key value` | Bare form only. Any option such as `EX` or `NX` gives `ERR syntax error`. Overwrites any type. **Blocked `BLPOP`/`BRPOP` callers waiting on `key` are woken with `WRONGTYPE`** (see [The SET case](#the-set-case)). | O(1), plus O(1) per woken waiter |
+| `SET key value` | Bare form only. Any option such as `EX` or `NX` gives `ERR syntax error`. Overwrites any type. **Blocked `BLPOP`/`BRPOP` callers waiting on `key` are woken with `WRONGTYPE`** (see [The SET case](#the-set-case)). | O(1), plus the cost of removing each woken waiter from its queues |
 | `EXISTS key [key ...]` | As in Redis. A key named twice is counted twice. | O(N) keys |
 | `LPUSH`/`RPUSH key value [value ...]` | As in Redis. The reply is the list length right after the push, before blocked clients take values from it. | O(1) per value, plus serving waiters |
 | `BLPOP`/`BRPOP key [key ...] timeout` | At most **5** keys. The timeout is a double in seconds (`0` = forever). A negative, non-numeric, NaN or infinite timeout is an error. | O(N) keys |
@@ -237,7 +237,8 @@ FIFO service among blocked clients, and the absence of stealing, are **fairness*
 history where a later client takes a value an earlier waiter wanted is still linearizable. This
 server provides FIFO anyway, as Redis does, and tests it separately (`fifo_order`,
 `store::serve_is_fifo`). A lost wake-up with a finite timeout is likewise a **liveness** bug: the
-waiter would just time out with `nil`. That is why H1 has its own tests.
+waiter would just time out with `nil`. That is why lost wake-ups have their own
+tests (`blpop_wakes_on_push`, `multi_key`).
 
 ### Other per-connection behavior
 
@@ -274,10 +275,10 @@ cargo clippy --all-targets -- -D warnings
 
 **How the tests were checked.** The key tests were *mutation-tested*: the guarded code was
 deliberately broken, and the test was confirmed to fail, before the code was restored. For example,
-replacing the H3 decision with an unconditional `nil` makes
+making a timed-out pop always answer `nil`, even if it was already served, makes
 `resolve_timeout_after_delivery_returns_value` fail. Removing the `SET` wake-up makes three tests
 fail. Racing graceful shutdown against a client that never reads hangs without the `select!` on
-writes. The randomized timeout/push stress test alone did *not* catch the H3 mutation, which is why
+writes. The randomized timeout/push stress test alone did *not* catch that mutation, which is why
 the deterministic unit tests exist.
 
 ---
